@@ -1,0 +1,30 @@
+{
+  "name": "apac-control",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "predev": "node scripts/copy-ocr-assets.mjs",
+    "build": "next build",
+    "prebuild": "node scripts/copy-ocr-assets.mjs",
+    "start": "next start",
+    "test": "node --experimental-strip-types --test src/lib/apac/classifier.test.ts"
+  },
+  "dependencies": {
+    "@tesseract.js-data/por": "^1.0.0",
+    "jspdf": "^4.2.1",
+    "next": "^16.5.3",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tesseract.js": "^7.0.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.9.0"
+  }
+}
