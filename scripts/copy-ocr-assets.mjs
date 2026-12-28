@@ -7,7 +7,7 @@ const publicRoot = path.join(root, 'public', 'assets', 'tesseract');
 const coreSource = path.join(root, 'node_modules', 'tesseract.js-core');
 const languageSource = path.join(root, 'node_modules', '@tesseract.js-data', 'por', '4.0.0_best_int', 'por.traineddata.gz');
 await fs.mkdir(path.join(publicRoot, 'lang'), { recursive: true });
-for (const name of ['worker.min.js', 'tesseract-core-lstm.js', 'tesseract-core-lstm.wasm']) {
+for (const name of ['worker.min.js', 'tesseract-core-lstm.wasm.js']) {
   const source = name === 'worker.min.js'
     ? path.join(root, 'node_modules', 'tesseract.js', 'dist', name)
     : path.join(coreSource, name);

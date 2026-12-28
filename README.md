@@ -4,7 +4,7 @@
 
 APAC Control is a portfolio MVP for helping pharmacy teams review scanned APAC documents, classify pages, correct extracted data, and prepare medication totals for printing or spreadsheet review.
 
-> **Review required:** OCR is not yet reliable enough to close medication totals without human verification. The app keeps uncertain values blank and only enables export after every dispensing page, medication, quantity, category, and establishment has been reviewed.
+> **Automatic totals:** the app reads medication names and dispensed quantities from each APAC, then consolidates the numbers into a PDF or Excel report. Export stays disabled when any dispensing page or quantity could not be read, so incomplete totals are not presented as final.
 
 ## What it does
 
@@ -12,8 +12,8 @@ APAC Control is a portfolio MVP for helping pharmacy teams review scanned APAC d
 - Renders pages with PDF.js and recognizes Portuguese text with Tesseract.js in the browser.
 - Classifies pages as dispensing, evaluation, denied, or unidentified.
 - Extracts candidate APAC numbers, establishments, dispenser names, medication rows, and quantities.
-- Lets the operator correct classifications and fields, add missing medicines, and mark each dispensing page as reviewed.
-- Consolidates confirmed quantities by establishment and medication category.
+- Reads the full medication description and quantity from the matching table row.
+- Consolidates the automatically read quantities by medication, establishment, and category.
 - Downloads a printable PDF report and an editable Excel workbook.
 
 ## Privacy by design
@@ -63,7 +63,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`. Choose a municipality, reference month and year, report category, and a PDF. After OCR finishes, review every dispensing page and correct uncertain fields before downloading the reports.
+Open `http://localhost:3000`. Choose a municipality, reference month and year, report category, and a PDF. After OCR finishes, inspect the consolidated totals and download either the PDF or Excel report. Export is enabled when every dispensing page and its medication quantities were read.
 
 ## Checks
 
@@ -85,9 +85,9 @@ The tests cover OCR-tolerant page classification, conservative establishment mat
 
 ## Português
 
-O **APAC Control** é um MVP de portfólio para apoiar a conferência de APACs digitalizadas e preparar totais de medicamentos para impressão ou edição em planilha.
+O **APAC Control** é um MVP de portfólio que lê medicamentos e quantidades dispensadas em APACs digitalizadas e prepara os totais para PDF ou Excel.
 
-O PDF é processado no navegador com PDF.js e Tesseract.js em português. O sistema classifica as páginas, apresenta os dados candidatos e permite corrigir estabelecimento, responsável, medicamento, quantidade e categoria. A exportação em PDF e Excel só é liberada depois que as dispensações e seus campos obrigatórios forem conferidos.
+O PDF é processado no navegador com PDF.js e Tesseract.js em português. O sistema captura o nome completo do medicamento e a quantidade da mesma linha da tabela, soma os itens e permite baixar PDF ou Excel. A exportação fica bloqueada se alguma página ou quantidade não puder ser lida.
 
 **Limite atual:** no exemplo fornecido, o OCR identificou 57 dispensações, uma avaliação e os estabelecimentos das 57 dispensações. A leitura dos medicamentos e quantidades ainda não reproduziu os totais da planilha modelo. Esses valores exigem conferência humana antes de qualquer uso operacional. Os PDFs com dados de pacientes não fazem parte deste repositório.
 

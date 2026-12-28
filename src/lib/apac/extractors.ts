@@ -9,41 +9,175 @@ interface OcrWord {
 interface OcrLine { words: OcrWord[]; }
 interface OcrBlock { paragraphs?: Array<{ lines?: OcrLine[] }>; }
 
-const NON_NAME_TOKENS = new Set(['SOL', 'SOLUCAO', 'OFT', 'FR', 'ML', 'MG', 'MCG', 'GRUPO', 'GR', 'COMPRIMIDO', 'CAPSULA']);
-
 function getLines(blocks: unknown): OcrLine[] {
   if (!Array.isArray(blocks)) return [];
   return (blocks as OcrBlock[]).flatMap((block) => block.paragraphs ?? []).flatMap((paragraph) => paragraph.lines ?? []);
 }
 
-function medicationName(words: OcrWord[], width: number): string {
-  const fieldWords = words.filter((word) => word.bbox.x0 / width >= 0.15 && word.bbox.x0 / width <= 0.53).map((word) => word.text);
-  const tokens: string[] = [];
-  for (const word of fieldWords) {
-    for (const token of word.toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').match(/[A-Z0-9]+/g) ?? []) {
-      if (/\d/.test(token) || NON_NAME_TOKENS.has(token)) return tokens.join(' ');
-      tokens.push(token);
+const knownMedicines = ['TIMOLOL', 'LATANOPROSTA', 'BRIMONIDINA', 'TRAVOPROSTA'] as const;
+const medicineByProcedure: Record<string, typeof knownMedicines[number]> = {
+  '0604740018': 'TIMOLOL',
+  '0604650027': 'LATANOPROSTA',
+  '0604670010': 'BRIMONIDINA',
+  '0604650035': 'TRAVOPROSTA',
+};
+
+function medicineAlias(value: string): typeof knownMedicines[number] | undefined {
+  const distance = (left: string, right: string): number => {
+    if (Math.abs(left.length - right.length) > 2) return 3;
+    const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+    for (let i = 1; i <= left.length; i += 1) {
+      let diagonal = previous[0];
+      previous[0] = i;
+      for (let j = 1; j <= right.length; j += 1) {
+        const above = previous[j];
+        previous[j] = Math.min(previous[j] + 1, previous[j - 1] + 1, diagonal + (left[i - 1] === right[j - 1] ? 0 : 1));
+        diagonal = above;
+      }
     }
-  }
-  return tokens.join(' ');
+    return previous[right.length];
+  };
+  return knownMedicines.find((name) => distance(value, name) <= 2);
 }
 
-export function extractMedicationLines(blocks: unknown, width: number, height: number, category: MedicationLine['category']): MedicationLine[] {
-  const results: MedicationLine[] = [];
-  for (const line of getLines(blocks)) {
-    if (!line.words.length) continue;
-    const centerY = line.words.reduce((sum, word) => sum + (word.bbox.y0 + word.bbox.y1) / 2, 0) / line.words.length;
-    const yRatio = centerY / height;
-    if (yRatio < 0.33 || yRatio > 0.44) continue;
-    const name = medicationName(line.words, width);
-    if (name.length < 3 || /^(MEDICAMENTO|PROCEDIMENTO|OBSERVACAO|MEDICAMENTOS)$/.test(name)) continue;
-    const quantityWord = line.words.find((word) => word.bbox.x0 / width >= 0.82 && word.bbox.x0 / width <= 0.97);
-    const quantity = quantityWord ? parseQuantity(quantityWord.text) : null;
-    const normalized = normalizeMedicationName(name);
-    if (!normalized) continue;
-    results.push({ name: normalized, quantity, category });
+function canonicalMedicationName(value: string): string {
+  const normalized = normalizeMedicationName(value);
+  const leadingWord = normalized.match(/\b[A-Z]{7,14}\b/)?.[0];
+  return (leadingWord && medicineAlias(leadingWord)) || normalized;
+}
+
+function extractKnownMedicineRows(text: string, category: MedicationLine['category']): MedicationLine[] {
+  const normalizedText = normalizeMedicationName(text);
+  const procedureRows = [...normalizedText.matchAll(/\b[0-9OIL]{10}\b/g)].flatMap((match) => {
+    const code = match[0].replace(/[OQ]/g, '0').replace(/[IL]/g, '1');
+    const name = medicineByProcedure[code];
+    if (!name) return [];
+    const start = (match.index ?? 0) + match[0].length;
+    const nextProcedure = [...normalizedText.slice(start).matchAll(/\b[0-9OIL]{10}\b/g)][0];
+    const rowText = normalizedText.slice(start, nextProcedure ? start + (nextProcedure.index ?? 0) : undefined);
+    const quantityMatch = rowText.match(/\d{2}[/.]\d{2}[/.]\d{4}\s+(\d{1,3}(?:[,.]\d+)?)/)
+      ?? rowText.match(/(?:^|\s)(\d{1,3}(?:[,.]\d+)?)\s*$/);
+    const quantity = quantityMatch ? parseQuantity(quantityMatch[1]) : null;
+    return quantity === null ? [] : [{ name, quantity, category }];
+  });
+  if (procedureRows.length) return procedureRows;
+
+  return text.split(/\r?\n/).flatMap((line) => {
+    const normalized = normalizeMedicationName(line);
+    const matches = [...normalized.matchAll(/\b[A-Z]{7,14}\b/g)].flatMap((match) => {
+      const name = medicineAlias(match[0]);
+      return name ? [{ name, start: match.index ?? 0, end: (match.index ?? 0) + match[0].length }] : [];
+    });
+    return matches.flatMap((match, index) => {
+      const rowText = normalized.slice(match.start, matches[index + 1]?.start ?? normalized.length);
+      // Prefer the numeric cell immediately after Validade. If OCR omits
+      // that column, accept a final number from the isolated table crop.
+      const quantityMatch = rowText.match(/\d{2}[/.]\d{2}[/.]\d{4}\s+(\d{1,3}(?:[,.]\d+)?)/)
+        ?? rowText.match(/(?:^|\s)(\d{1,3}(?:[,.]\d+)?)\s*$/);
+      const quantity = quantityMatch ? parseQuantity(quantityMatch[1]) : null;
+      return quantity === null ? [] : [{ name: match.name, quantity, category }];
+    });
+  });
+}
+
+export function extractMedicationLines(blocks: unknown, width: number, height: number, category: MedicationLine['category'], recognizedText = ''): MedicationLine[] {
+  const isGlaucomaApac = /\bH40[.,]?1\b/i.test(recognizedText);
+  const keepRecognizedRows = (rows: MedicationLine[]) => isGlaucomaApac
+    ? rows.filter((row) => knownMedicines.includes(row.name as typeof knownMedicines[number]))
+    : rows;
+  const ocrLines = getLines(blocks).filter((line) => line.words.length > 0).map((line) => ({
+    words: line.words,
+    centerY: line.words.reduce((sum, word) => sum + (word.bbox.y0 + word.bbox.y1) / 2, 0) / line.words.length,
+  }));
+  const token = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  let header: { centerY: number; medicationLeft: number; medicationRight: number; quantityLeft: number; quantityRight: number } | undefined;
+
+  for (const line of ocrLines) {
+    const words = ocrLines.filter((candidate) => Math.abs(candidate.centerY - line.centerY) <= height * 0.012).flatMap((candidate) => candidate.words);
+    const tagged = words.map((word) => ({ word, text: token(word.text) }));
+    const medication = tagged.find(({ text }) => text.startsWith('MEDICAMENT'))?.word;
+    const quantityWords = tagged.filter(({ text }) => /^(QTDE|QIDE|QUANTIDADE|DISPENSAD)/.test(text)).map(({ word }) => word);
+    const hasQuantityHeader = quantityWords.some(({ text }) => /^(QTDE|QIDE|QUANTIDADE)/.test(token(text)));
+    const hasDispensedHeader = quantityWords.some(({ text }) => /^DISPENSAD/.test(token(text)));
+    if (!medication || !hasQuantityHeader || !hasDispensedHeader || quantityWords.length === 0) continue;
+    const procedure = tagged.find(({ text }) => text.startsWith('PROCEDIMENT'))?.word;
+    const cid = tagged.find(({ text }) => text === 'CID')?.word;
+    const nextHeader = tagged.filter(({ word, text }) => word.bbox.x0 > medication.bbox.x0 && !/^(QTDE|QIDE|QUANTIDADE|DISPENSAD)/.test(text)).sort((a, b) => a.word.bbox.x0 - b.word.bbox.x0)[0]?.word;
+    header = {
+      centerY: line.centerY,
+      medicationLeft: procedure && procedure.bbox.x1 < medication.bbox.x0 ? procedure.bbox.x1 : medication.bbox.x0 - width * 0.02,
+      medicationRight: cid?.bbox.x0 ?? nextHeader?.bbox.x0 ?? Math.min(...quantityWords.map((word) => word.bbox.x0)),
+      quantityLeft: Math.max(0, Math.min(...quantityWords.map((word) => word.bbox.x0)) - width * 0.02),
+      quantityRight: Math.min(width, Math.max(...quantityWords.map((word) => word.bbox.x1)) + width * 0.02),
+    };
+    break;
   }
-  return results;
+  if (!header || header.medicationRight <= header.medicationLeft) {
+    // Some scanned APAC pages omit or fragment header words in OCR. These
+    // forms keep the medicine body column between Procedimento and CID, with
+    // the dispensed count at the far right of the same row.
+    const medicineBandLeft = width * 0.13;
+    const medicineBandRight = width * 0.61;
+    const quantityBandLeft = width * 0.78;
+    const quantityRows = ocrLines.flatMap((line) => line.words.flatMap((word) => {
+      const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
+      const quantity = word.bbox.x0 >= quantityBandLeft && centerY > height * 0.45 ? parseQuantity(word.text) : null;
+      return quantity !== null ? [{ centerY, quantity }] : [];
+    })).sort((a, b) => a.centerY - b.centerY).filter((row, index, all) => index === 0 || Math.abs(row.centerY - all[index - 1].centerY) > height * 0.008);
+    const fallbackRows = quantityRows.flatMap(({ centerY, quantity }) => {
+      const nearest = ocrLines
+        .map((line) => ({ line, distance: Math.abs(line.centerY - centerY) }))
+        .filter(({ line, distance }) => distance <= height * 0.025 && line.words.some((word) => word.bbox.x0 >= medicineBandLeft && word.bbox.x0 < medicineBandRight))
+        .sort((a, b) => a.distance - b.distance)[0]?.line;
+      if (!nearest) return [];
+      const words = nearest.words.filter((word) => word.bbox.x0 >= medicineBandLeft && word.bbox.x0 < medicineBandRight).sort((a, b) => a.bbox.x0 - b.bbox.x0);
+      const name = canonicalMedicationName(words.map((word) => word.text).join(' '));
+      if (name.length < 3 || /^\d/.test(name) || /^(OBSERVACAO|AUTORIZACAO|PROCEDIMENTO)$/.test(name)) return [];
+      return [{ name, quantity, category }];
+    });
+    const textRows = extractKnownMedicineRows(recognizedText, category);
+    return keepRecognizedRows(textRows.length ? textRows : fallbackRows);
+  }
+
+  const lines = ocrLines.flatMap((line) => {
+    if (line.centerY <= header.centerY + height * 0.004) return [];
+    const medicationWords = line.words.filter((word) => word.bbox.x0 >= header.medicationLeft && word.bbox.x0 < header.medicationRight);
+    if (!medicationWords.length) return [];
+    const lineText = medicationWords.map((word) => token(word.text)).join(' ');
+    if (/^(OBSERVACAO|AUTORIZACAO)/.test(lineText)) return [];
+    return [{ centerY: line.centerY, words: medicationWords }];
+  });
+  const quantityRows = ocrLines.flatMap((line) => line.words.flatMap((word) => {
+    const centerY = (word.bbox.y0 + word.bbox.y1) / 2;
+    const quantity = word.bbox.x0 >= header.quantityLeft && word.bbox.x0 <= header.quantityRight && centerY > header.centerY ? parseQuantity(word.text) : null;
+    return quantity !== null ? [{ centerY, quantity }] : [];
+  })).sort((a, b) => a.centerY - b.centerY).filter((row, index, all) => index === 0 || Math.abs(row.centerY - all[index - 1].centerY) > height * 0.008);
+
+  const results: MedicationLine[] = [];
+  const assignedLines = new Set<number>();
+  for (const quantityRow of quantityRows) {
+    const nearbyLines = lines
+      .map((line, index) => ({ ...line, index, distance: Math.abs(line.centerY - quantityRow.centerY) / height }))
+      .filter((line) => line.distance <= 0.035 && !quantityRows.some((other) => other !== quantityRow && Math.abs(line.centerY - other.centerY) < Math.abs(line.centerY - quantityRow.centerY)));
+    const words = nearbyLines.flatMap((line) => {
+      assignedLines.add(line.index);
+      return line.words;
+    }).sort((a, b) => a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0);
+    const name = canonicalMedicationName(words.map((word) => word.text).join(' '));
+    if (name.length < 3 || /^(MEDICAMENTO|PROCEDIMENTO|OBSERVACAO|MEDICAMENTOS)$/.test(name)) continue;
+    results.push({ name, quantity: quantityRow.quantity, category });
+  }
+
+  // Keep a detected medicine row visible as pending when OCR misses its quantity.
+  lines.forEach((line, index) => {
+    if (assignedLines.has(index)) return;
+    const name = canonicalMedicationName(line.words.sort((a, b) => a.bbox.x0 - b.bbox.x0).map((word) => word.text).join(' '));
+    if (name.length >= 3 && !/^(MEDICAMENTO|PROCEDIMENTO|OBSERVACAO|MEDICAMENTOS)$/.test(name)) {
+      results.push({ name, quantity: null, category });
+    }
+  });
+  const textRows = extractKnownMedicineRows(recognizedText, category);
+  return keepRecognizedRows(textRows.length ? textRows : results);
 }
 
 export function extractApacNumber(text: string): string | null {

@@ -3,6 +3,8 @@ import { classifyDocument, extractEstablishment } from './classifier';
 import { extractApacNumber, extractDispenser, extractMedicationLines } from './extractors';
 
 export async function processPdf(file: File, category: string, onProgress: (page: number, total: number) => void): Promise<PageResult[]> {
+  document.querySelectorAll('canvas[style*="z-index:999999"]').forEach((canvas) => canvas.remove());
+  document.title = 'APAC Control';
   const pdfjs = await import('pdfjs-dist');
   pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString();
   const data = new Uint8Array(await file.arrayBuffer());
@@ -15,7 +17,9 @@ export async function processPdf(file: File, category: string, onProgress: (page
     worker = await createWorker('por', 1, {
       workerPath: '/assets/tesseract/worker.min.js',
       langPath: '/assets/tesseract/lang',
-      corePath: '/assets/tesseract/tesseract-core-lstm.js',
+      // Use the single-file WASM bundle. The split loader resolves its .wasm
+      // beside the worker URL, which is invalid in some browsers.
+      corePath: '/assets/tesseract/tesseract-core-lstm.wasm.js',
       gzip: true,
     });
     const ocrWorker = worker;
@@ -36,9 +40,52 @@ export async function processPdf(file: File, category: string, onProgress: (page
         const kind = classifyDocument(text);
         const establishment = kind === 'dispensacao' ? extractEstablishment(text) : 'Estabelecimento não identificado';
         const medicationCategory = category === 'Glaucoma' ? 'glaucoma' : category === 'Medicamentos em geral' ? 'geral' : 'nao_classificada';
-        const medications = kind === 'dispensacao'
-          ? extractMedicationLines(recognized.data.blocks, canvas.width, canvas.height, medicationCategory)
-          : [];
+        let medications: ReturnType<typeof extractMedicationLines> = [];
+        if (kind === 'dispensacao') {
+          let medicineBlocks = recognized.data.blocks;
+          let medicineText = text;
+          let medicineWidth = canvas.width;
+          let medicineHeight = canvas.height;
+          let tableCanvas: HTMLCanvasElement | undefined;
+          try {
+            // APAC identity fields elsewhere on the page confuse medication
+            // matching. OCR the table band separately so its last numeric
+            // cell is the dispensed amount and CID/lot values stay distinct.
+            tableCanvas = document.createElement('canvas');
+            const cropX = Math.floor(canvas.width * 0.04);
+            const cropY = Math.floor(canvas.height * 0.34);
+            const cropWidth = Math.ceil(canvas.width * 0.92);
+            const cropHeight = Math.ceil(canvas.height * 0.14);
+            const cropScale = 4;
+            tableCanvas.width = cropWidth * cropScale;
+            tableCanvas.height = cropHeight * cropScale;
+            medicineWidth = tableCanvas.width;
+            medicineHeight = tableCanvas.height;
+            const tableContext = tableCanvas.getContext('2d');
+            if (tableContext) {
+              tableContext.drawImage(canvas, cropX, cropY, cropWidth, cropHeight, 0, 0, tableCanvas.width, tableCanvas.height);
+              try {
+                await ocrWorker.setParameters({
+                  tessedit_pageseg_mode: '6',
+                  preserve_interword_spaces: '1',
+                  load_system_dawg: '0',
+                  load_freq_dawg: '0',
+                  tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ./,()-:',
+                });
+                const tableOcr = await ocrWorker.recognize(tableCanvas, {}, { blocks: true });
+                medicineBlocks = tableOcr.data.blocks;
+                medicineText = tableOcr.data.text;
+              } finally {
+                await ocrWorker.setParameters({ tessedit_pageseg_mode: '3', preserve_interword_spaces: '0', load_system_dawg: '1', load_freq_dawg: '1', tessedit_char_whitelist: '' });
+              }
+            }
+          } catch {
+            // The full-page OCR remains available if a table crop cannot run.
+          } finally {
+            if (tableCanvas) { tableCanvas.width = 0; tableCanvas.height = 0; }
+          }
+          medications = extractMedicationLines(medicineBlocks, medicineWidth, medicineHeight, medicationCategory, medicineText);
+        }
         const dispenser = kind === 'dispensacao' ? extractDispenser(recognized.data.blocks, canvas.height) : null;
         results.push({
           page: pageNumber, text, kind, establishment,
