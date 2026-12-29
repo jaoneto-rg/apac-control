@@ -10,20 +10,25 @@ export interface ReportMetadata {
 const categoryLabel = { glaucoma: 'Glaucoma', geral: 'Medicamentos em geral', nao_classificada: 'Categoria não classificada' } as const;
 
 export function consolidate(pages: PageResult[]) {
-  const groups = new Map<string, { establishment: string; category: string; apacs: Set<number>; dispensers: Set<string>; totals: Map<string, number> }>();
+  const groups = new Map<string, { establishment: string; category: string; apacs: Set<string>; dispensers: Set<string>; totals: Map<string, number> }>();
   for (const page of pages) {
-    if (page.kind !== 'dispensacao') continue;
+    if (page.kind !== 'dispensacao' || page.duplicateOf) continue;
     for (const medication of page.medications) {
       const category = categoryLabel[medication.category];
-      const key = `${page.establishment}|${category}`;
-      const group = groups.get(key) ?? { establishment: page.establishment, category, apacs: new Set<number>(), dispensers: new Set<string>(), totals: new Map<string, number>() };
-      group.apacs.add(page.page);
-      if (page.dispenser) group.dispensers.add(page.dispenser);
-      if (medication.quantity !== null) group.totals.set(medication.name, (group.totals.get(medication.name) ?? 0) + medication.quantity);
-      groups.set(key, group);
+      const apacKey = page.apacNumber ?? `${page.sourceFileIndex ?? 0}:${page.page}`;
+      for (const establishment of ['CONTAGEM GERAL', page.establishment]) {
+        const key = `${establishment}|${category}`;
+        const group = groups.get(key) ?? { establishment, category, apacs: new Set<string>(), dispensers: new Set<string>(), totals: new Map<string, number>() };
+        group.apacs.add(apacKey);
+        if (page.dispenser) group.dispensers.add(page.dispenser);
+        if (medication.quantity !== null) group.totals.set(medication.name, (group.totals.get(medication.name) ?? 0) + medication.quantity);
+        groups.set(key, group);
+      }
     }
   }
-  return [...groups.values()].map((group) => ({ ...group, items: [...group.totals.entries()].map(([name, quantity]) => ({ name, quantity })).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')) }));
+  return [...groups.values()]
+    .sort((a, b) => Number(b.establishment === 'CONTAGEM GERAL') - Number(a.establishment === 'CONTAGEM GERAL') || a.category.localeCompare(b.category, 'pt-BR') || a.establishment.localeCompare(b.establishment, 'pt-BR'))
+    .map((group) => ({ ...group, items: [...group.totals.entries()].map(([name, quantity]) => ({ name, quantity })).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')) }));
 }
 
 export async function downloadPdfReport(metadata: ReportMetadata, pages: PageResult[]) {

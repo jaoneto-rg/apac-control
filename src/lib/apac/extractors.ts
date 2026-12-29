@@ -22,6 +22,69 @@ const medicineByProcedure: Record<string, typeof knownMedicines[number]> = {
   '0604650035': 'TRAVOPROSTA',
 };
 
+export const validatedMedicationCatalog = Object.entries(medicineByProcedure).map(([procedureCode, name]) => ({ procedureCode, name, category: 'glaucoma' as const }));
+
+function medicationForProcedure(value: string): typeof knownMedicines[number] | undefined {
+  const code = value.toUpperCase().replace(/[OQ]/g, '0').replace(/[IL]/g, '1').replace(/[^0-9]/g, '');
+  return medicineByProcedure[code];
+}
+
+export function findMedicationTableRegion(blocks: unknown, height: number): { y: number; height: number } | null {
+  const lines = getLines(blocks).filter((line) => line.words.length > 0).map((line) => ({
+    words: line.words,
+    centerY: line.words.reduce((sum, word) => sum + (word.bbox.y0 + word.bbox.y1) / 2, 0) / line.words.length,
+  }));
+  const token = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  for (const line of lines) {
+    const headerWords = lines.filter((candidate) => Math.abs(candidate.centerY - line.centerY) <= height * 0.02).flatMap((candidate) => candidate.words);
+    const headers = headerWords.map((word) => token(word.text));
+    const hasMedicine = headers.some((value) => value.startsWith('MEDICAMENT'));
+    const hasQuantity = headers.some((value) => /^(QTDE|QIDE|QUANTIDADE)$/.test(value));
+    const hasDispensed = headers.some((value) => value.startsWith('DISPENSAD'));
+    if (!hasMedicine || !hasQuantity || !hasDispensed) continue;
+    const headerTop = Math.min(...headerWords.map((word) => word.bbox.y0));
+    const y = Math.max(0, headerTop - height * 0.008);
+    return { y, height: Math.min(height * 0.17, height - y) };
+  }
+  return null;
+}
+
+function extractProcedureCodeRows(blocks: unknown, width: number, height: number, category: MedicationLine['category']): MedicationLine[] {
+  const lines = getLines(blocks);
+  const words = lines.flatMap((line) => line.words);
+  const codes = words.flatMap((word) => {
+    const code = word.text.toUpperCase().replace(/[OQ]/g, '0').replace(/[IL]/g, '1').replace(/[^0-9]/g, '');
+    return /^\d{10}$/.test(code) && word.bbox.x0 <= width * 0.26
+      ? [{ code, medicine: medicationForProcedure(code), y: (word.bbox.y0 + word.bbox.y1) / 2 }]
+      : [];
+  });
+  const quantities = words.flatMap((word, index) => {
+    const quantity = word.bbox.x0 >= width * 0.76 ? parseQuantity(word.text) : null;
+    return quantity === null ? [] : [{ index, word, quantity, y: (word.bbox.y0 + word.bbox.y1) / 2 }];
+  });
+  const usedQuantities = new Set<number>();
+  return codes.map(({ code, medicine, y }) => {
+    const candidate = quantities
+      .filter((entry) => !usedQuantities.has(entry.index) && Math.abs(entry.y - y) <= height * 0.035)
+      .sort((a, b) => Math.abs(a.y - y) - Math.abs(b.y - y))[0];
+    if (candidate) usedQuantities.add(candidate.index);
+    const medicationLine = lines
+      .map((line) => ({ line, y: line.words.reduce((sum, word) => sum + (word.bbox.y0 + word.bbox.y1) / 2, 0) / Math.max(line.words.length, 1) }))
+      .filter(({ line, y: lineY }) => Math.abs(lineY - y) <= height * 0.035 && line.words.some((word) => word.bbox.x0 >= width * 0.13 && word.bbox.x0 < width * 0.61))
+      .sort((left, right) => Math.abs(left.y - y) - Math.abs(right.y - y))[0]?.line;
+    const rowName = medicationLine
+      ? canonicalMedicationName(medicationLine.words.filter((word) => word.bbox.x0 >= width * 0.13 && word.bbox.x0 < width * 0.61).sort((a, b) => a.bbox.x0 - b.bbox.x0).map((word) => word.text).join(' '))
+      : '';
+    const normalizedRowName = normalizeMedicationName(rowName);
+    const matchedKnownName = !medicine || !normalizedRowName || normalizedRowName.includes(medicine);
+    const name = medicine && matchedKnownName ? medicine : rowName;
+    const rowCategory = category === 'nao_classificada'
+      ? (medicine ? 'glaucoma' : 'geral')
+      : category;
+    return { name, quantity: candidate?.quantity ?? null, category: rowCategory, procedureCode: code, codeValidated: Boolean(medicine && matchedKnownName) };
+  });
+}
+
 function medicineAlias(value: string): typeof knownMedicines[number] | undefined {
   const distance = (left: string, right: string): number => {
     if (Math.abs(left.length - right.length) > 2) return 3;
@@ -58,7 +121,12 @@ function extractKnownMedicineRows(text: string, category: MedicationLine['catego
     const quantityMatch = rowText.match(/\d{2}[/.]\d{2}[/.]\d{4}\s+(\d{1,3}(?:[,.]\d+)?)/)
       ?? rowText.match(/(?:^|\s)(\d{1,3}(?:[,.]\d+)?)\s*$/);
     const quantity = quantityMatch ? parseQuantity(quantityMatch[1]) : null;
-    return quantity === null ? [] : [{ name, quantity, category }];
+    const rowNames = [...rowText.matchAll(/\b[A-Z]{7,14}\b/g)].flatMap((token) => {
+      const rowName = medicineAlias(token[0]);
+      return rowName ? [rowName] : [];
+    });
+    const codeValidated = !rowNames.some((rowName) => rowName !== name);
+    return quantity === null ? [] : [{ name, quantity, category, procedureCode: code, codeValidated }];
   });
   if (procedureRows.length) return procedureRows;
 
@@ -82,9 +150,20 @@ function extractKnownMedicineRows(text: string, category: MedicationLine['catego
 
 export function extractMedicationLines(blocks: unknown, width: number, height: number, category: MedicationLine['category'], recognizedText = ''): MedicationLine[] {
   const isGlaucomaApac = /\bH40[.,]?1\b/i.test(recognizedText);
-  const keepRecognizedRows = (rows: MedicationLine[]) => isGlaucomaApac
-    ? rows.filter((row) => knownMedicines.includes(row.name as typeof knownMedicines[number]))
-    : rows;
+  const keepRecognizedRows = (rows: MedicationLine[]) => {
+    const scopedRows = isGlaucomaApac
+      ? rows.filter((row) => knownMedicines.includes(row.name as typeof knownMedicines[number]) || row.codeValidated === false).map((row) => ({ ...row, category: 'glaucoma' as const }))
+      : rows;
+    const normalizedRows = category === 'nao_classificada'
+      ? scopedRows.map((row): MedicationLine => ({ ...row, category: knownMedicines.includes(row.name as typeof knownMedicines[number]) ? 'glaucoma' : 'geral' }))
+      : scopedRows;
+    return normalizedRows.filter((row, index, all) => all.findIndex((candidate) => candidate.name === row.name && candidate.quantity === row.quantity && candidate.category === row.category) === index);
+  };
+  const codeRows = extractProcedureCodeRows(blocks, width, height, category);
+  const textRows = extractKnownMedicineRows(recognizedText, category);
+  const knownRows = [...codeRows, ...textRows].filter((row, index, all) => all.findIndex((candidate) => candidate.name === row.name && candidate.quantity === row.quantity) === index);
+  if (codeRows.length && category !== 'nao_classificada') return keepRecognizedRows([...codeRows, ...knownRows]);
+  if (knownRows.length && category !== 'nao_classificada') return keepRecognizedRows(knownRows);
   const ocrLines = getLines(blocks).filter((line) => line.words.length > 0).map((line) => ({
     words: line.words,
     centerY: line.words.reduce((sum, word) => sum + (word.bbox.y0 + word.bbox.y1) / 2, 0) / line.words.length,
@@ -135,8 +214,7 @@ export function extractMedicationLines(blocks: unknown, width: number, height: n
       if (name.length < 3 || /^\d/.test(name) || /^(OBSERVACAO|AUTORIZACAO|PROCEDIMENTO)$/.test(name)) return [];
       return [{ name, quantity, category }];
     });
-    const textRows = extractKnownMedicineRows(recognizedText, category);
-    return keepRecognizedRows(textRows.length ? textRows : fallbackRows);
+    return keepRecognizedRows([...knownRows, ...fallbackRows]);
   }
 
   const lines = ocrLines.flatMap((line) => {
@@ -176,8 +254,7 @@ export function extractMedicationLines(blocks: unknown, width: number, height: n
       results.push({ name, quantity: null, category });
     }
   });
-  const textRows = extractKnownMedicineRows(recognizedText, category);
-  return keepRecognizedRows(textRows.length ? textRows : results);
+  return keepRecognizedRows([...knownRows, ...results]);
 }
 
 export function extractApacNumber(text: string): string | null {

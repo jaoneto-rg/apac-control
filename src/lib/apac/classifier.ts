@@ -26,6 +26,7 @@ export function classifyDocument(text: string): DocumentKind {
   const value = clean(text);
   if (hasFuzzyToken(value, 'INDEFERIMENTO', 2) || hasFuzzyToken(value, 'INDEFERIDO', 2)) return 'indeferimento';
   if (hasFuzzyToken(value, 'AVALIACAO', 1)) return 'avaliacao';
+  if (value.includes('OUTRO PROCESSO') || value.includes('PROCESSO ADMINISTRATIVO')) return 'outro_processo';
   const title = hasFuzzyToken(value, 'DISPENSACAO', 2);
   const structure = hasFuzzyToken(value, 'MEDICAMENTO', 2) &&
     (hasFuzzyToken(value, 'QTDE', 1) || hasFuzzyToken(value, 'DISPENSADA', 2)) &&
